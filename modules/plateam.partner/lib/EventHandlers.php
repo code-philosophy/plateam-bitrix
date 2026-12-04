@@ -303,23 +303,44 @@ class EventHandlers
     }
 
     /**
-     * Текст ошибки холда попадает в ответ оформления, даже если ядро
-     * подменяет EventResult общей фразой.
+     * Текст ошибки холда попадает в ответ оформления.
+     * sale.order.ajax на этом ядре зовёт обработчик через ExecuteModuleEventEx
+     * и передаёт массивы, не Bitrix\Main\Event:
+     * JsData — (&$jsData, &$arParams), ResultPrepared — (&$arResult, &$arUserResult, &$arParams).
+     *
+     * @param mixed $result
+     * @param mixed $second
      */
-    public static function onOrderComponentResult(Event $event): void
+    public static function onOrderComponentResult(&$result = null, &$second = null): void
     {
+        if ($second === null && $result === null) {
+            return;
+        }
+        if ($result instanceof Event) {
+            $params = $result->getParameters();
+            $message = SessionBridge::peekOrderError();
+            if ($message === '') {
+                return;
+            }
+            if (isset($params['RESULT']) && is_array($params['RESULT'])) {
+                self::appendOrderError($params['RESULT'], $message);
+            }
+            if (isset($params['JS_DATA']) && is_array($params['JS_DATA'])) {
+                self::appendOrderError($params['JS_DATA'], $message);
+            }
+            SessionBridge::pullOrderError();
+            return;
+        }
+        if (!is_array($result)) {
+            return;
+        }
+
         $message = SessionBridge::peekOrderError();
         if ($message === '') {
             return;
         }
 
-        $params = $event->getParameters();
-        if (isset($params['RESULT']) && is_array($params['RESULT'])) {
-            self::appendOrderError($params['RESULT'], $message);
-        }
-        if (isset($params['JS_DATA']) && is_array($params['JS_DATA'])) {
-            self::appendOrderError($params['JS_DATA'], $message);
-        }
+        self::appendOrderError($result, $message);
         SessionBridge::pullOrderError();
     }
 
