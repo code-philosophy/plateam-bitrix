@@ -18,6 +18,7 @@ class OrderPropertyInstaller
         ['CODE' => 'PLATEAM_PAID_SENT', 'NAME' => 'PLATEAM paid sent', 'TYPE' => 'STRING', 'DEFAULT' => ''],
         ['CODE' => 'PLATEAM_ISSUED', 'NAME' => 'PLATEAM issued (JSON)', 'TYPE' => 'STRING', 'DEFAULT' => ''],
         ['CODE' => 'PLATEAM_CHECKOUT_TOKEN', 'NAME' => 'PLATEAM checkoutToken', 'TYPE' => 'STRING', 'DEFAULT' => ''],
+        ['CODE' => 'PLATEAM_CANCEL_SENT', 'NAME' => 'PLATEAM cancel sent', 'TYPE' => 'STRING', 'DEFAULT' => ''],
     ];
 
     public static function install(): void

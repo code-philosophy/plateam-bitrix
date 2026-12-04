@@ -20,7 +20,11 @@ class SessionBridge
         'issued' => 'PLATEAM_ISSUED',
         /** Short-lived widget checkout token (wt_…) for POST /holds */
         'checkoutToken' => 'PLATEAM_CHECKOUT_TOKEN',
+        /** Y or E:… after orders/cancelled */
+        'cancelSent' => 'PLATEAM_CANCEL_SENT',
     ];
+
+    public const ORDER_ERROR_KEY = 'PLATEAM_ORDER_ERROR';
 
     public static function stashCheckout(array $data): void
     {
@@ -132,9 +136,48 @@ class SessionBridge
     {
         $collection = $order->getPropertyCollection();
         $prop = self::findOrderProp($collection, $code);
+        if (!$prop) {
+            $prop = self::createOrderProp($order, $code);
+        }
         if ($prop) {
             $prop->setValue($value);
         }
+    }
+
+    /**
+     * Свойство, добавленное в этом запросе, ещё не лежит в коллекции заказа.
+     *
+     * @return \Bitrix\Sale\PropertyValue|\Bitrix\Sale\PropertyValueBase|null
+     */
+    private static function createOrderProp(\Bitrix\Sale\Order $order, string $code)
+    {
+        if (!class_exists(\Bitrix\Sale\Internals\OrderPropsTable::class)) {
+            return null;
+        }
+        $personTypeId = (int) $order->getPersonTypeId();
+        if ($personTypeId <= 0) {
+            return null;
+        }
+        $row = \Bitrix\Sale\Internals\OrderPropsTable::getList([
+            'filter' => [
+                '=CODE' => $code,
+                '=PERSON_TYPE_ID' => $personTypeId,
+            ],
+            'limit' => 1,
+        ])->fetch();
+        if (!is_array($row)) {
+            return null;
+        }
+        $collection = $order->getPropertyCollection();
+        if (!method_exists($collection, 'createItem')) {
+            return null;
+        }
+        try {
+            $item = $collection->createItem($row);
+        } catch (\Throwable $e) {
+            return null;
+        }
+        return $item ?: null;
     }
 
     /**
@@ -176,11 +219,40 @@ class SessionBridge
 
     public static function orderIdForApi(\Bitrix\Sale\Order $order): string
     {
-        $account = (string) $order->getField('ACCOUNT_NUMBER');
+        $account = trim((string) $order->getField('ACCOUNT_NUMBER'));
         if ($account !== '') {
             return $account;
         }
-        return 'bx-' . (int) $order->getId();
+        $id = (int) $order->getId();
+        if ($id > 0) {
+            return 'bx-' . $id;
+        }
+        return '';
+    }
+
+    public static function setOrderError(string $message): void
+    {
+        if (!isset($_SESSION) || !is_array($_SESSION)) {
+            return;
+        }
+        $_SESSION[self::ORDER_ERROR_KEY] = $message;
+    }
+
+    public static function peekOrderError(): string
+    {
+        if (!isset($_SESSION[self::ORDER_ERROR_KEY])) {
+            return '';
+        }
+        return trim((string) $_SESSION[self::ORDER_ERROR_KEY]);
+    }
+
+    public static function pullOrderError(): string
+    {
+        $message = self::peekOrderError();
+        if (isset($_SESSION[self::ORDER_ERROR_KEY])) {
+            unset($_SESSION[self::ORDER_ERROR_KEY]);
+        }
+        return $message;
     }
 
     public static function rubToKop($price): int

@@ -12,12 +12,14 @@ class OrderDiscount
     public const FALLBACK_PAY_SYSTEM_NAME = 'PLATEAM';
 
     /**
-     * Корректирует сумму платежа под cashKop.
-     * Не трогаем DISCOUNT_PRICE / doFinalAction — ломает AJAX-расчёт checkout Bitrix.
+     * Два платежа: сертификаты и остаток деньгами.
+     * Цену заказа и скидку Битрикса не меняем.
+     *
+     * @return bool false, если сертификатный платёж не удалось создать
      */
-    public static function apply(\Bitrix\Sale\Order $order, int $certKop, int $cashKop): void
+    public static function apply(\Bitrix\Sale\Order $order, int $certKop, int $cashKop): bool
     {
-        self::adjustPayments($order, $cashKop);
+        return self::splitPayments($order, $certKop, $cashKop);
     }
 
     /** @return array{sesKop:int,uesKop:int,certKop:int,cashKop:int} */
@@ -38,35 +40,95 @@ class OrderDiscount
         ];
     }
 
-    private static function adjustPayments(\Bitrix\Sale\Order $order, int $cashKop): void
+    /**
+     * Платёж покупателя остаётся его платёжной системой, SUM = остаток деньгами.
+     * Сертификаты — отдельный оплаченный платёж. Повторный вызов не создаёт второй.
+     */
+    private static function splitPayments(\Bitrix\Sale\Order $order, int $certKop, int $cashKop): bool
     {
+        $priceRub = round((float) $order->getPrice(), 2);
         $cashRub = round(max(0, $cashKop) / 100, 2);
-        $collection = $order->getPaymentCollection();
+        if ($cashRub > $priceRub) {
+            $cashRub = $priceRub;
+        }
+        $certRub = round(max(0, $priceRub - $cashRub), 2);
+        if ($certKop <= 0) {
+            return true;
+        }
 
+        $collection = $order->getPaymentCollection();
+        $cashPayment = null;
+        $certPayment = null;
         foreach ($collection as $payment) {
             if ($payment->isInner()) {
                 continue;
             }
-            $payment->setField('SUM', $cashRub);
-            return;
+            if ((string) $payment->getField('XML_ID') === self::CERT_PAYMENT_XML_ID) {
+                $certPayment = $payment;
+                continue;
+            }
+            if ($cashPayment === null) {
+                $cashPayment = $payment;
+            }
         }
 
-        if ($cashRub <= 0) {
-            return;
+        if ($cashPayment && !$cashPayment->isPaid()) {
+            $cashPayment->setField('SUM', $cashRub);
+            if ($cashRub <= 0) {
+                self::closeZeroCashPayment($cashPayment);
+            }
+        } elseif (!$cashPayment && $cashRub > 0) {
+            $paySystem = self::resolvePaySystem((int) $order->getPersonTypeId());
+            if ($paySystem['id'] <= 0) {
+                return false;
+            }
+            $created = $collection->createItem();
+            $created->setFields([
+                'SUM' => $cashRub,
+                'CURRENCY' => $order->getCurrency(),
+                'PAY_SYSTEM_ID' => $paySystem['id'],
+                'PAY_SYSTEM_NAME' => $paySystem['name'],
+            ]);
         }
 
-        $paySystem = self::resolvePaySystem((int) $order->getPersonTypeId());
-        if ($paySystem['id'] <= 0) {
-            return;
+        if ($certPayment) {
+            if (!$certPayment->isPaid()) {
+                $certPayment->setField('SUM', $certRub);
+                $certPayment->setField('PAY_SYSTEM_NAME', 'PLATEAM сертификаты');
+            }
+        } else {
+            $paySystemId = self::defaultPaySystemId((int) $order->getPersonTypeId());
+            if ($paySystemId <= 0 || $certRub <= 0) {
+                return false;
+            }
+            $certPayment = $collection->createItem();
+            $certPayment->setFields([
+                'SUM' => $certRub,
+                'CURRENCY' => $order->getCurrency(),
+                'PAY_SYSTEM_ID' => $paySystemId,
+                'PAY_SYSTEM_NAME' => 'PLATEAM сертификаты',
+                'XML_ID' => self::CERT_PAYMENT_XML_ID,
+            ]);
         }
 
-        $payment = $collection->createItem();
-        $payment->setFields([
-            'SUM' => $cashRub,
-            'CURRENCY' => $order->getCurrency(),
-            'PAY_SYSTEM_ID' => $paySystem['id'],
-            'PAY_SYSTEM_NAME' => $paySystem['name'],
-        ]);
+        if (!$certPayment->isPaid()) {
+            $paid = $certPayment->setPaid('Y');
+            if ($paid instanceof \Bitrix\Main\Result && !$paid->isSuccess()) {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    /** Нулевой остаток не должен уводить на эквайринг. */
+    private static function closeZeroCashPayment($payment): void
+    {
+        $paid = $payment->setPaid('Y');
+        $failed = $paid instanceof \Bitrix\Main\Result && !$paid->isSuccess();
+        if ($failed && method_exists($payment, 'delete')) {
+            $payment->delete();
+        }
     }
 
     public static function defaultPaySystemId(int $personTypeId): int

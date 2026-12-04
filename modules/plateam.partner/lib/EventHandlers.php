@@ -2,15 +2,22 @@
 
 namespace Plateam\Partner;
 
+use Bitrix\Main\Error;
 use Bitrix\Main\Event;
+use Bitrix\Main\EventResult;
 use Bitrix\Main\Loader;
 
 class EventHandlers
 {
     private static bool $orderSaveBusy = false;
     private static bool $coverBusy = false;
+    private static bool $cancelBusy = false;
+    private static bool $saveAborted = false;
 
-    /** Stash → свойства и сумма платежа до сохранения заказа (SOA сохраняет несколько раз). */
+    /**
+     * Сертификаты резервируются до записи заказа.
+     * Без выбранных сертификатов заказ не меняется: один денежный платёж.
+     */
     public static function onOrderBeforeSaved(Event $event): void
     {
         if (!Loader::includeModule('sale') || !Config::isConfigured()) {
@@ -18,7 +25,23 @@ class EventHandlers
         }
         /** @var \Bitrix\Sale\Order|null $order */
         $order = $event->getParameter('ENTITY');
-        if (!$order instanceof \Bitrix\Sale\Order || $order->isPaid()) {
+        if (!$order instanceof \Bitrix\Sale\Order || $order->isPaid() || $order->isCanceled()) {
+            return;
+        }
+        if (self::$saveAborted) {
+            $message = SessionBridge::peekOrderError();
+            if ($message === '') {
+                $message = 'Не удалось зарезервировать сертификаты PLATEAM.';
+            }
+            self::abortOrderSave($event, $message);
+            return;
+        }
+        SessionBridge::pullOrderError();
+
+        $props = SessionBridge::readOrderProps($order);
+        $holdId = SessionBridge::resolvedHoldId($props);
+        if ($holdId !== '') {
+            self::keepHeldSplit($order, $props);
             return;
         }
 
@@ -27,7 +50,27 @@ class EventHandlers
             return;
         }
 
-        self::applyCheckoutToOrder($order, $checkout);
+        $amounts = OrderDiscount::normalizeAmounts(
+            SessionBridge::rubToKop($order->getPrice()),
+            (int) ($checkout['sesKop'] ?? 0),
+            (int) ($checkout['uesKop'] ?? 0),
+        );
+        if ($amounts['certKop'] <= 0) {
+            self::rememberIdentity($order, $checkout);
+            return;
+        }
+
+        $apiOrderId = SessionBridge::orderIdForApi($order);
+        if ($apiOrderId === '') {
+            self::rememberIdentity($order, $checkout);
+            SessionBridge::writeOrderProp($order, SessionBridge::PROP_CODES['holdId'], 'E:no_order_number');
+            return;
+        }
+
+        $error = self::reserveCertificates($order, $checkout, $amounts, $apiOrderId);
+        if ($error !== '') {
+            self::abortOrderSave($event, $error);
+        }
     }
 
     public static function onOrderSaved(Event $event): void
@@ -47,10 +90,8 @@ class EventHandlers
             if ($isNew) {
                 SessionBridge::clearCheckout();
                 SessionBridge::flagResetPickCookie();
-                // Reserve certificates early (partial cash + certs), not only at paid sync.
-                $props = SessionBridge::readOrderProps($order);
-                self::ensureHold($order, $props);
             }
+            self::markHeldCertificatePaid($order);
             self::coverCertificateRemainder($order);
             self::maybeAutoPayZeroCash($order);
         } finally {
@@ -83,7 +124,7 @@ class EventHandlers
     /** Полное покрытие сертификатами — без реквизитов, сразу paid в Bitrix. */
     private static function maybeAutoPayZeroCash(\Bitrix\Sale\Order $order): void
     {
-        if ($order->isPaid()) {
+        if ($order->isPaid() || $order->isCanceled()) {
             return;
         }
 
@@ -101,13 +142,18 @@ class EventHandlers
         }
 
         $paymentCollection = $order->getPaymentCollection();
+        $changed = false;
         foreach ($paymentCollection as $payment) {
             if ($payment->isInner()) {
                 continue;
             }
             if (!$payment->isPaid()) {
                 $payment->setPaid('Y');
+                $changed = true;
             }
+        }
+        if (!$changed && $order->isPaid()) {
+            return;
         }
         $order->save();
     }
@@ -133,6 +179,9 @@ class EventHandlers
 
     public static function scheduleSync(int $orderId): void
     {
+        if ($orderId <= 0) {
+            return;
+        }
         register_shutdown_function(static function () use ($orderId): void {
             if (function_exists('fastcgi_finish_request')) {
                 @fastcgi_finish_request();
@@ -142,12 +191,12 @@ class EventHandlers
     }
 
     /**
-     * Карта (cash) уже оплачена, сертификаты ещё нет — закрываем остаток,
-     * иначе заказ Bitrix остаётся неоплаченным и OnSaleOrderPaid не вызывается.
+     * Денежная часть закрыта. Сертификатный платёж создаётся при оформлении,
+     * здесь только доводим уже существующий и синхронизируем полную оплату.
      */
     public static function coverCertificateRemainder(\Bitrix\Sale\Order $order): void
     {
-        if (self::$coverBusy || $order->isPaid()) {
+        if (self::$coverBusy || $order->isPaid() || $order->isCanceled()) {
             return;
         }
 
@@ -185,30 +234,13 @@ class EventHandlers
             self::scheduleSync((int) $order->getId());
             return;
         }
-
-        $paySystemId = OrderDiscount::defaultPaySystemId((int) $order->getPersonTypeId());
-        if ($paySystemId <= 0) {
+        if (!$certPayment || $certPayment->isPaid()) {
             return;
         }
 
         self::$coverBusy = true;
         try {
-            if ($certPayment) {
-                if (!$certPayment->isPaid()) {
-                    $certPayment->setField('SUM', $remain);
-                    $certPayment->setPaid('Y');
-                }
-            } else {
-                $certPayment = $collection->createItem();
-                $certPayment->setFields([
-                    'SUM' => $remain,
-                    'CURRENCY' => $order->getCurrency(),
-                    'PAY_SYSTEM_ID' => $paySystemId,
-                    'PAY_SYSTEM_NAME' => 'PLATEAM сертификаты',
-                    'XML_ID' => OrderDiscount::CERT_PAYMENT_XML_ID,
-                ]);
-                $certPayment->setPaid('Y');
-            }
+            $certPayment->setPaid('Y');
             $order->save();
         } finally {
             self::$coverBusy = false;
@@ -217,17 +249,78 @@ class EventHandlers
 
     public static function onOrderCanceled(Event $event): void
     {
-        if (!Loader::includeModule('sale') || !Config::isConfigured()) {
+        if (self::$cancelBusy || !Loader::includeModule('sale') || !Config::isConfigured()) {
             return;
         }
         /** @var \Bitrix\Sale\Order|null $order */
         $order = $event->getParameter('ENTITY');
-        if (!$order instanceof \Bitrix\Sale\Order) {
+        if (!$order instanceof \Bitrix\Sale\Order || !$order->isCanceled()) {
+            return;
+        }
+
+        $props = SessionBridge::readOrderProps($order);
+        if (($props['cancelSent'] ?? '') === 'Y') {
+            return;
+        }
+
+        $holdId = SessionBridge::resolvedHoldId($props);
+        $certKop = (int) ($props['sesKop'] ?? 0) + (int) ($props['uesKop'] ?? 0);
+        $paidSent = (string) ($props['paidSent'] ?? '');
+        if ($holdId === '' && $certKop <= 0 && $paidSent !== 'Y') {
             return;
         }
 
         $orderId = SessionBridge::orderIdForApi($order);
-        (new OrderSync())->markCancelled(['orderId' => $orderId]);
+        if ($orderId === '') {
+            return;
+        }
+
+        self::$cancelBusy = true;
+        try {
+            $sync = (new OrderSync())->markCancelled(['orderId' => $orderId]);
+            $ok = !empty($sync['ok']);
+            $err = $ok ? '' : self::formatApiError($sync);
+
+            if ($paidSent !== 'Y' && $holdId !== '') {
+                $release = (new HoldService())->releaseHold($holdId);
+                if (empty($release['ok'])) {
+                    $ok = false;
+                    $releaseErr = self::formatApiError($release);
+                    $err = $err !== '' ? $err : $releaseErr;
+                }
+            }
+
+            OrderPropertyInstaller::install();
+            SessionBridge::writeOrderProp(
+                $order,
+                SessionBridge::PROP_CODES['cancelSent'],
+                $ok ? 'Y' : ('E:' . substr($err !== '' ? $err : 'cancel_failed', 0, 40))
+            );
+            $order->save();
+        } finally {
+            self::$cancelBusy = false;
+        }
+    }
+
+    /**
+     * Текст ошибки холда попадает в ответ оформления, даже если ядро
+     * подменяет EventResult общей фразой.
+     */
+    public static function onOrderComponentResult(Event $event): void
+    {
+        $message = SessionBridge::peekOrderError();
+        if ($message === '') {
+            return;
+        }
+
+        $params = $event->getParameters();
+        if (isset($params['RESULT']) && is_array($params['RESULT'])) {
+            self::appendOrderError($params['RESULT'], $message);
+        }
+        if (isset($params['JS_DATA']) && is_array($params['JS_DATA'])) {
+            self::appendOrderError($params['JS_DATA'], $message);
+        }
+        SessionBridge::pullOrderError();
     }
 
     public static function syncOrderPaid(int $orderId): void
@@ -366,7 +459,7 @@ class EventHandlers
             return;
         }
 
-        self::applyCheckoutToOrder($order, $checkout);
+        self::applyCheckoutToOrder($order, $checkout, null, null, false);
         $order->save();
     }
 
@@ -397,6 +490,9 @@ class EventHandlers
         }
 
         $orderId = SessionBridge::orderIdForApi($order);
+        if ($orderId === '') {
+            return;
+        }
         $hold = (new HoldService())->createHold([
             'orderId' => $orderId,
             'visitorId' => $visitorId,
@@ -421,19 +517,28 @@ class EventHandlers
         $order->save();
     }
 
-    private static function applyCheckoutToOrder(\Bitrix\Sale\Order $order, array $checkout): void
-    {
+    /**
+     * @param array{sesKop:int,uesKop:int,certKop:int,cashKop:int}|null $amounts
+     */
+    private static function applyCheckoutToOrder(
+        \Bitrix\Sale\Order $order,
+        array $checkout,
+        ?array $amounts = null,
+        ?string $holdId = null,
+        bool $splitPayments = true
+    ): bool {
         OrderPropertyInstaller::install();
 
         $visitorId = trim((string) ($checkout['visitorId'] ?? ''));
         $userId = trim((string) ($checkout['userId'] ?? ''));
         $checkoutToken = trim((string) ($checkout['checkoutToken'] ?? ''));
-        $orderTotalKop = SessionBridge::rubToKop($order->getPrice());
-        $amounts = OrderDiscount::normalizeAmounts(
-            $orderTotalKop,
-            (int) ($checkout['sesKop'] ?? 0),
-            (int) ($checkout['uesKop'] ?? 0),
-        );
+        if ($amounts === null) {
+            $amounts = OrderDiscount::normalizeAmounts(
+                SessionBridge::rubToKop($order->getPrice()),
+                (int) ($checkout['sesKop'] ?? 0),
+                (int) ($checkout['uesKop'] ?? 0),
+            );
+        }
 
         if ($visitorId !== '') {
             SessionBridge::writeOrderProp($order, SessionBridge::PROP_CODES['visitorId'], $visitorId);
@@ -444,10 +549,192 @@ class EventHandlers
         if ($checkoutToken !== '') {
             SessionBridge::writeOrderProp($order, SessionBridge::PROP_CODES['checkoutToken'], $checkoutToken);
         }
+        if ($holdId !== null && $holdId !== '') {
+            SessionBridge::writeOrderProp($order, SessionBridge::PROP_CODES['holdId'], $holdId);
+        }
         SessionBridge::writeOrderProp($order, SessionBridge::PROP_CODES['sesKop'], (string) $amounts['sesKop']);
         SessionBridge::writeOrderProp($order, SessionBridge::PROP_CODES['uesKop'], (string) $amounts['uesKop']);
         SessionBridge::writeOrderProp($order, SessionBridge::PROP_CODES['cashKop'], (string) $amounts['cashKop']);
 
-        OrderDiscount::apply($order, $amounts['certKop'], $amounts['cashKop']);
+        if (!$splitPayments || $amounts['certKop'] <= 0) {
+            return true;
+        }
+
+        return OrderDiscount::apply($order, $amounts['certKop'], $amounts['cashKop']);
+    }
+
+    /** @param array<string, mixed> $checkout */
+    private static function rememberIdentity(\Bitrix\Sale\Order $order, array $checkout): void
+    {
+        OrderPropertyInstaller::install();
+        $visitorId = trim((string) ($checkout['visitorId'] ?? ''));
+        $userId = trim((string) ($checkout['userId'] ?? ''));
+        $checkoutToken = trim((string) ($checkout['checkoutToken'] ?? ''));
+        if ($visitorId !== '') {
+            SessionBridge::writeOrderProp($order, SessionBridge::PROP_CODES['visitorId'], $visitorId);
+        }
+        if ($userId !== '') {
+            SessionBridge::writeOrderProp($order, SessionBridge::PROP_CODES['userId'], $userId);
+        }
+        if ($checkoutToken !== '') {
+            SessionBridge::writeOrderProp($order, SessionBridge::PROP_CODES['checkoutToken'], $checkoutToken);
+        }
+    }
+
+    /** Оплаченный сертификатный платёж сохраняется вместе с заказом, повторно не создаётся. */
+    private static function markHeldCertificatePaid(\Bitrix\Sale\Order $order): void
+    {
+        if ($order->isPaid() || $order->isCanceled()) {
+            return;
+        }
+        $props = SessionBridge::readOrderProps($order);
+        if (SessionBridge::resolvedHoldId($props) === '') {
+            return;
+        }
+        $changed = false;
+        foreach ($order->getPaymentCollection() as $payment) {
+            if ($payment->isInner()) {
+                continue;
+            }
+            if ((string) $payment->getField('XML_ID') !== OrderDiscount::CERT_PAYMENT_XML_ID) {
+                continue;
+            }
+            if (!$payment->isPaid()) {
+                $payment->setPaid('Y');
+                $changed = true;
+            }
+        }
+        if ($changed) {
+            $order->save();
+        }
+    }
+
+    /** @param array<string, string> $props */
+    private static function keepHeldSplit(\Bitrix\Sale\Order $order, array $props): void
+    {
+        $stored = (int) ($props['sesKop'] ?? 0) + (int) ($props['uesKop'] ?? 0) + (int) ($props['cashKop'] ?? 0);
+        $orderTotalKop = SessionBridge::rubToKop($order->getPrice());
+        $paidSent = (string) ($props['paidSent'] ?? '');
+        if ($stored > 0 && $orderTotalKop !== $stored) {
+            if ($paidSent === '' || $paidSent === 'E:price_changed') {
+                SessionBridge::writeOrderProp($order, SessionBridge::PROP_CODES['paidSent'], 'E:price_changed');
+            }
+            return;
+        }
+        if ($paidSent === 'E:price_changed') {
+            SessionBridge::writeOrderProp($order, SessionBridge::PROP_CODES['paidSent'], '');
+        }
+        OrderDiscount::apply(
+            $order,
+            (int) ($props['sesKop'] ?? 0) + (int) ($props['uesKop'] ?? 0),
+            (int) ($props['cashKop'] ?? 0),
+        );
+    }
+
+    /**
+     * @param array<string, mixed> $checkout
+     * @param array{sesKop:int,uesKop:int,certKop:int,cashKop:int} $amounts
+     */
+    private static function reserveCertificates(
+        \Bitrix\Sale\Order $order,
+        array $checkout,
+        array $amounts,
+        string $apiOrderId
+    ): string {
+        $visitorId = trim((string) ($checkout['visitorId'] ?? ''));
+        $checkoutToken = trim((string) ($checkout['checkoutToken'] ?? ''));
+        if ($visitorId === '' || $checkoutToken === '') {
+            return 'Не удалось применить сертификаты PLATEAM. Обновите страницу и оформите заказ ещё раз.';
+        }
+
+        $hold = (new HoldService())->createHold([
+            'orderId' => $apiOrderId,
+            'visitorId' => $visitorId,
+            'userId' => trim((string) ($checkout['userId'] ?? '')) ?: null,
+            'sesKop' => $amounts['sesKop'],
+            'uesKop' => $amounts['uesKop'],
+            'checkoutToken' => $checkoutToken,
+        ]);
+        $holdId = ($hold['ok'] && is_array($hold['body']) && !empty($hold['body']['holdId']))
+            ? (string) $hold['body']['holdId']
+            : '';
+        if ($holdId === '') {
+            return self::holdFailureMessage($hold);
+        }
+
+        try {
+            $applied = self::applyCheckoutToOrder($order, $checkout, $amounts, $holdId, true);
+        } catch (\Throwable $e) {
+            $applied = false;
+        }
+        if ($applied) {
+            return '';
+        }
+
+        (new HoldService())->releaseHold($holdId);
+        return 'Не удалось провести оплату сертификатами PLATEAM: на сайте не настроена платёжная система.';
+    }
+
+    /** @param array<string, mixed> $result */
+    private static function holdFailureMessage(array $result): string
+    {
+        $detail = self::formatApiError($result);
+        $message = 'Не удалось зарезервировать сертификаты PLATEAM. Попробуйте ещё раз или оформите заказ без сертификатов.';
+        if ($detail !== '' && preg_match('/^[A-Za-z0-9_.:-]{1,40}$/', $detail)) {
+            $message .= ' (' . $detail . ')';
+        }
+        return $message;
+    }
+
+    private static function abortOrderSave(Event $event, string $message): void
+    {
+        self::$saveAborted = true;
+        SessionBridge::setOrderError($message);
+        $error = class_exists(\Bitrix\Sale\ResultError::class)
+            ? new \Bitrix\Sale\ResultError($message, 'PLATEAM_HOLD')
+            : new Error($message, 'PLATEAM_HOLD');
+        $event->addResult(new EventResult(EventResult::ERROR, $error, 'plateam.partner'));
+    }
+
+    /** @param array<string, mixed> $data */
+    private static function appendOrderError(array &$data, string $message): void
+    {
+        self::pushErrorMessage($data, $message);
+        if (isset($data['JS_DATA']) && is_array($data['JS_DATA'])) {
+            self::pushErrorMessage($data['JS_DATA'], $message);
+        }
+        if (isset($data['order']) && is_array($data['order'])) {
+            self::pushErrorMessage($data['order'], $message);
+        }
+    }
+
+    /** @param array<string, mixed> $data */
+    private static function pushErrorMessage(array &$data, string $message): void
+    {
+        if (!isset($data['ERROR']) || !is_array($data['ERROR'])) {
+            $data['ERROR'] = [];
+        }
+        if (self::errorListHas($data['ERROR'], $message)) {
+            return;
+        }
+        if (array_key_exists('MAIN', $data['ERROR']) && is_array($data['ERROR']['MAIN'])) {
+            $data['ERROR']['MAIN'][] = $message;
+            return;
+        }
+        $data['ERROR'][] = $message;
+    }
+
+    /** @param array<mixed> $list */
+    private static function errorListHas(array $list, string $message): bool
+    {
+        foreach ($list as $item) {
+            if ($item === $message) {
+                return true;
+            }
+            if (is_array($item) && in_array($message, $item, true)) {
+                return true;
+            }
+        }
+        return false;
     }
 }

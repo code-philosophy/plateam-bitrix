@@ -42,5 +42,7 @@ $eventManager->addEventHandler('sale', 'OnSaleOrderSaved', ['Plateam\\Partner\\E
 $eventManager->addEventHandler('sale', 'OnSalePaymentEntitySaved', ['Plateam\\Partner\\EventHandlers', 'onPaymentSaved']);
 $eventManager->addEventHandler('sale', 'OnSaleOrderPaid', ['Plateam\\Partner\\EventHandlers', 'onOrderPaid']);
 $eventManager->addEventHandler('sale', 'OnSaleOrderCanceled', ['Plateam\\Partner\\EventHandlers', 'onOrderCanceled']);
+$eventManager->addEventHandler('sale', 'OnSaleComponentOrderResultPrepared', ['Plateam\\Partner\\EventHandlers', 'onOrderComponentResult']);
+$eventManager->addEventHandler('sale', 'OnSaleComponentOrderJsData', ['Plateam\\Partner\\EventHandlers', 'onOrderComponentResult']);
 
 \Plateam\Partner\PromoBridge::register();

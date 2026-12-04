@@ -81,6 +81,8 @@ class plateam_partner extends CModule
             ['OnSalePaymentEntitySaved', 'onPaymentSaved'],
             ['OnSaleOrderPaid', 'onOrderPaid'],
             ['OnSaleOrderCanceled', 'onOrderCanceled'],
+            ['OnSaleComponentOrderResultPrepared', 'onOrderComponentResult'],
+            ['OnSaleComponentOrderJsData', 'onOrderComponentResult'],
         ];
         foreach ($saleHandlers as [$event, $method]) {
             $em->registerEventHandler(
@@ -118,6 +120,8 @@ class plateam_partner extends CModule
             ['OnSalePaymentEntitySaved', 'onPaymentSaved'],
             ['OnSaleOrderPaid', 'onOrderPaid'],
             ['OnSaleOrderCanceled', 'onOrderCanceled'],
+            ['OnSaleComponentOrderResultPrepared', 'onOrderComponentResult'],
+            ['OnSaleComponentOrderJsData', 'onOrderComponentResult'],
         ];
         foreach ($saleHandlers as [$event, $method]) {
             $em->unRegisterEventHandler(
