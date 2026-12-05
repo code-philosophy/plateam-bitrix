@@ -477,6 +477,22 @@
       loadPick();
     }
 
+    /** Первый заход с балансом: списать оба сертификата, пока покупатель сам не выключит плитку. */
+    function ensureDefaultPick(session) {
+      var bal = (session && session.balance) || {};
+      var sesAvail = bal.sesForThisPartnerKop || 0;
+      var uesAvail = bal.uesKop || 0;
+      if (sesAvail <= 0 && uesAvail <= 0) return;
+      try {
+        if (sessionStorage.getItem(PICK_KEY)) return;
+      } catch (e) {
+        return;
+      }
+      pick.ses = sesAvail > 0;
+      pick.ues = uesAvail > 0;
+      savePick();
+    }
+
     if (baseTotal.kop > 0) {
       baseTotal.formatted = rub(baseTotal.kop);
     }
@@ -922,18 +938,18 @@
         return;
       }
 
-      if (summaryOnly) {
-        renderSummary(session);
-        return;
-      }
-
       var bal = session.balance || {};
       var spendable = (bal.sesForThisPartnerKop || 0) + (bal.uesKop || 0);
       if (spendable <= 0) {
-        renderPending(session);
+        if (summaryOnly) {
+          renderSummary(session);
+        } else {
+          renderPending(session);
+        }
         return;
       }
 
+      ensureDefaultPick(session);
       renderTiles(session);
     }
 
@@ -998,7 +1014,7 @@
     }
 
     function maybeStashSession(session) {
-      if (!session || !session.visitorId || summaryOnly) return;
+      if (!session || !session.visitorId) return;
       stash(session);
     }
 
@@ -1012,14 +1028,19 @@
     }
 
     function isCheckoutPayClick(target) {
-      var btn = target.closest('button, input[type="submit"], input[type="button"], a');
+      if (!target || !target.closest) return false;
+      var btn = target.closest(
+        '#bx-soa-orderSave, button, input[type="submit"], input[type="button"], a, .btn',
+      );
       if (!btn) return false;
-      var form = btn.closest('form');
-      if (!form) return false;
-      if (form.id === 'bx-soa-order-form') return true;
-      if (form.querySelector('.bx-soa-section')) return true;
-      if (btn.name === 'confirmorder' || btn.name === 'BasketOrder') return true;
-      return false;
+      if (btn.id === 'bx-soa-orderSave' || btn.name === 'confirmorder' || btn.name === 'BasketOrder') {
+        return true;
+      }
+      var text = (btn.textContent || btn.value || '').toLowerCase();
+      if (text.indexOf('оформить') === -1 && text.indexOf('подтвердить заказ') === -1) {
+        return false;
+      }
+      return !!btn.closest('#bx-soa-order-form, #bx-soa-order, .bx-soa, form');
     }
 
     waitForBitrixHooks(20000);
@@ -1130,15 +1151,42 @@
       maybeStashSession(session);
     });
 
+    var lettingSubmitThrough = false;
     document.addEventListener(
       'click',
       function (ev) {
-        if (isCheckoutPayClick(ev.target) || isCartToOrderClick(ev.target)) {
-          var s = sessionForStash();
-          if (s) {
-            stashBeacon(s);
-          }
+        if (lettingSubmitThrough) return;
+        var pay = isCheckoutPayClick(ev.target);
+        var toOrder = !pay && isCartToOrderClick(ev.target);
+        if (!pay && !toOrder) return;
+        var s = sessionForStash();
+        if (!s) return;
+        if (toOrder) {
+          stashBeacon(s);
+          return;
         }
+        var use = calcUse(s);
+        if (!(use.certKop > 0)) {
+          stashBeacon(s);
+          return;
+        }
+        ev.preventDefault();
+        ev.stopPropagation();
+        var btn = ev.target.closest('#bx-soa-orderSave, button, input, a, .btn');
+        stash(s).then(function (res) {
+          if (!res || !res.ok) {
+            window.alert(
+              'Не удалось применить сертификаты. Обновите страницу и оформите заказ ещё раз.',
+            );
+            return;
+          }
+          lettingSubmitThrough = true;
+          try {
+            if (btn) btn.click();
+          } finally {
+            lettingSubmitThrough = false;
+          }
+        });
       },
       true,
     );

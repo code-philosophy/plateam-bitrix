@@ -32,6 +32,30 @@ class SessionBridge
             return;
         }
         $prev = self::peekCheckout() ?? [];
+        if (!empty($data['identityOnly'])) {
+            $visitorId = trim((string) ($data['visitorId'] ?? ''));
+            if ($visitorId === '') {
+                $visitorId = (string) ($prev['visitorId'] ?? '');
+            }
+            $userId = trim((string) ($data['userId'] ?? ''));
+            if ($userId === '') {
+                $userId = (string) ($prev['userId'] ?? '');
+            }
+            $checkoutToken = trim((string) ($data['checkoutToken'] ?? ''));
+            if ($checkoutToken === '') {
+                $checkoutToken = (string) ($prev['checkoutToken'] ?? '');
+            }
+            $_SESSION[self::SESSION_KEY] = [
+                'visitorId' => $visitorId,
+                'userId' => $userId,
+                'checkoutToken' => $checkoutToken,
+                'sesKop' => (int) ($prev['sesKop'] ?? 0),
+                'uesKop' => (int) ($prev['uesKop'] ?? 0),
+                'useSes' => !empty($prev['useSes']),
+                'useUes' => !empty($prev['useUes']),
+            ];
+            return;
+        }
         $useSes = array_key_exists('useSes', $data) ? self::truthy($data['useSes']) : !empty($prev['useSes']);
         $useUes = array_key_exists('useUes', $data) ? self::truthy($data['useUes']) : !empty($prev['useUes']);
         $incomingSes = (int) ($data['sesKop'] ?? 0);

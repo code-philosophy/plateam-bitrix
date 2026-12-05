@@ -44,10 +44,7 @@ $stashUrl = htmlspecialcharsbx($arResult['STASH_URL'] ?? '');
         visitorId: session.visitorId,
         userId: session.userId || '',
         checkoutToken: session.checkoutToken || '',
-        sesKop: 0,
-        uesKop: 0,
-        useSes: false,
-        useUes: false,
+        identityOnly: true,
         sessid: sid,
       }),
     }).catch(function () {});

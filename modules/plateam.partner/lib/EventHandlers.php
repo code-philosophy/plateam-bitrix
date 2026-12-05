@@ -62,8 +62,8 @@ class EventHandlers
 
         $apiOrderId = SessionBridge::orderIdForApi($order);
         if ($apiOrderId === '') {
-            self::rememberIdentity($order, $checkout);
-            SessionBridge::writeOrderProp($order, SessionBridge::PROP_CODES['holdId'], 'E:no_order_number');
+            // Номер появляется только после insert. Суммы пишем сейчас, холд и платежи — в OnSaleOrderSaved.
+            self::applyCheckoutToOrder($order, $checkout, $amounts, null, false);
             return;
         }
 
@@ -86,7 +86,9 @@ class EventHandlers
 
         self::$orderSaveBusy = true;
         try {
+            $checkout = SessionBridge::peekCheckout();
             $isNew = (bool) $event->getParameter('IS_NEW');
+            self::completeDeferredHold($order, $checkout);
             if ($isNew) {
                 SessionBridge::clearCheckout();
                 SessionBridge::flagResetPickCookie();
@@ -155,7 +157,7 @@ class EventHandlers
         if (!$changed && $order->isPaid()) {
             return;
         }
-        $order->save();
+        self::persistOrderParts($order);
     }
 
     public static function onOrderPaid(Event $event): void
@@ -611,6 +613,103 @@ class EventHandlers
         }
     }
 
+    /**
+     * Холд и два оплаченных платежа, если в BeforeSaved номера заказа ещё не было.
+     *
+     * @param array<string, mixed>|null $checkout
+     */
+    private static function completeDeferredHold(\Bitrix\Sale\Order $order, ?array $checkout): void
+    {
+        if ($order->isPaid() || $order->isCanceled()) {
+            return;
+        }
+        $props = SessionBridge::readOrderProps($order);
+        if (SessionBridge::resolvedHoldId($props) !== '') {
+            return;
+        }
+        $rawHold = trim((string) ($props['holdId'] ?? ''));
+        if ($rawHold !== '' && strncmp($rawHold, 'E:', 2) === 0 && $rawHold !== 'E:no_order_number') {
+            return;
+        }
+
+        $sesKop = (int) ($props['sesKop'] ?? 0);
+        $uesKop = (int) ($props['uesKop'] ?? 0);
+        $cashKop = (int) ($props['cashKop'] ?? 0);
+        if ($sesKop + $uesKop <= 0) {
+            if (!is_array($checkout)) {
+                return;
+            }
+            $normalized = OrderDiscount::normalizeAmounts(
+                SessionBridge::rubToKop($order->getPrice()),
+                (int) ($checkout['sesKop'] ?? 0),
+                (int) ($checkout['uesKop'] ?? 0),
+            );
+            if ($normalized['certKop'] <= 0) {
+                return;
+            }
+            $sesKop = $normalized['sesKop'];
+            $uesKop = $normalized['uesKop'];
+            $cashKop = $normalized['cashKop'];
+        }
+        $amounts = [
+            'sesKop' => $sesKop,
+            'uesKop' => $uesKop,
+            'certKop' => $sesKop + $uesKop,
+            'cashKop' => $cashKop,
+        ];
+        if (!is_array($checkout)) {
+            $checkout = [
+                'visitorId' => (string) ($props['visitorId'] ?? ''),
+                'userId' => (string) ($props['userId'] ?? ''),
+                'checkoutToken' => (string) ($props['checkoutToken'] ?? ''),
+                'sesKop' => $sesKop,
+                'uesKop' => $uesKop,
+            ];
+        }
+
+        $apiOrderId = SessionBridge::orderIdForApi($order);
+        if ($apiOrderId === '') {
+            SessionBridge::writeOrderProp($order, SessionBridge::PROP_CODES['holdId'], 'E:no_order_number');
+            self::persistOrderParts($order);
+            return;
+        }
+
+        $error = self::reserveCertificates($order, $checkout, $amounts, $apiOrderId);
+        if ($error !== '') {
+            SessionBridge::writeOrderProp(
+                $order,
+                SessionBridge::PROP_CODES['holdId'],
+                'E:' . substr($error, 0, 80)
+            );
+            SessionBridge::setOrderError($error);
+            self::persistOrderParts($order);
+            return;
+        }
+        self::persistOrderParts($order);
+    }
+
+    /**
+     * Order::save() внутри OnSaleOrderSaved не записывает изменения: сохранение уже идёт.
+     * Платежи и свойства пишем отдельно.
+     */
+    private static function persistOrderParts(\Bitrix\Sale\Order $order): void
+    {
+        try {
+            $props = $order->getPropertyCollection();
+            if ($props && method_exists($props, 'save')) {
+                $props->save();
+            }
+        } catch (\Throwable $e) {
+        }
+        try {
+            $payments = $order->getPaymentCollection();
+            if ($payments && method_exists($payments, 'save')) {
+                $payments->save();
+            }
+        } catch (\Throwable $e) {
+        }
+    }
+
     /** Оплаченный сертификатный платёж сохраняется вместе с заказом, повторно не создаётся. */
     private static function markHeldCertificatePaid(\Bitrix\Sale\Order $order): void
     {
@@ -627,7 +726,7 @@ class EventHandlers
             return;
         }
         OrderDiscount::apply($order, $sesKop, $uesKop, (int) ($props['cashKop'] ?? 0));
-        $order->save();
+        self::persistOrderParts($order);
     }
 
     /** @param array<string, string> $props */

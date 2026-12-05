@@ -35,7 +35,7 @@ Auth Partner API: `Authorization: Bearer <partner_api_key>` только server-
 3. свойства заказа, в т.ч. `PLATEAM_CHECKOUT_TOKEN`
 4. `HoldService::createHold` → тело с `checkoutToken` + `operationId` / `Idempotency-Key`
 
-Без токена hold на оформлении не проходит: заказ с выбранными сертификатами не сохраняется, покупатель видит ошибку. Если у заказа ещё нет номера, оплата не делится и в `PLATEAM_HOLD_ID` пишется `E:no_order_number`.
+Без токена hold на оформлении не проходит: заказ с выбранными сертификатами не сохраняется, покупатель видит ошибку. Если номера в `OnSaleOrderBeforeSaved` ещё нет, суммы пишутся в свойства, а холд и платежи создаются в `OnSaleOrderSaved`, когда номер уже есть.
 
 Повторный hold не создаётся, если в заказе уже есть настоящий `holdId`. Цена заказа после резерва не пересчитывает сертификаты: при расхождении в `PLATEAM_PAID_SENT` пишется `E:price_changed`.
 
