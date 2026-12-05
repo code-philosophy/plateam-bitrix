@@ -108,7 +108,7 @@ class EventHandlers
         if (!$payment instanceof \Bitrix\Sale\Payment || !$payment->isPaid() || $payment->isInner()) {
             return;
         }
-        if ((string) $payment->getField('XML_ID') === OrderDiscount::CERT_PAYMENT_XML_ID) {
+        if (OrderDiscount::isCertificateXmlId((string) $payment->getField('XML_ID'))) {
             return;
         }
         $collection = $payment->getCollection();
@@ -208,7 +208,7 @@ class EventHandlers
 
         $collection = $order->getPaymentCollection();
         $cashPaid = false;
-        $certPayment = null;
+        $unpaidCerts = [];
         $paidSum = 0.0;
         foreach ($collection as $payment) {
             if ($payment->isPaid()) {
@@ -217,8 +217,10 @@ class EventHandlers
             if ($payment->isInner()) {
                 continue;
             }
-            if ((string) $payment->getField('XML_ID') === OrderDiscount::CERT_PAYMENT_XML_ID) {
-                $certPayment = $payment;
+            if (OrderDiscount::isCertificateXmlId((string) $payment->getField('XML_ID'))) {
+                if (!$payment->isPaid()) {
+                    $unpaidCerts[] = $payment;
+                }
                 continue;
             }
             if ($payment->isPaid()) {
@@ -234,13 +236,15 @@ class EventHandlers
             self::scheduleSync((int) $order->getId());
             return;
         }
-        if (!$certPayment || $certPayment->isPaid()) {
+        if ($unpaidCerts === []) {
             return;
         }
 
         self::$coverBusy = true;
         try {
-            $certPayment->setPaid('Y');
+            foreach ($unpaidCerts as $certPayment) {
+                $certPayment->setPaid('Y');
+            }
             $order->save();
         } finally {
             self::$coverBusy = false;
@@ -581,7 +585,12 @@ class EventHandlers
             return true;
         }
 
-        return OrderDiscount::apply($order, $amounts['certKop'], $amounts['cashKop']);
+        return OrderDiscount::apply(
+            $order,
+            (int) $amounts['sesKop'],
+            (int) $amounts['uesKop'],
+            (int) $amounts['cashKop']
+        );
     }
 
     /** @param array<string, mixed> $checkout */
@@ -612,22 +621,13 @@ class EventHandlers
         if (SessionBridge::resolvedHoldId($props) === '') {
             return;
         }
-        $changed = false;
-        foreach ($order->getPaymentCollection() as $payment) {
-            if ($payment->isInner()) {
-                continue;
-            }
-            if ((string) $payment->getField('XML_ID') !== OrderDiscount::CERT_PAYMENT_XML_ID) {
-                continue;
-            }
-            if (!$payment->isPaid()) {
-                $payment->setPaid('Y');
-                $changed = true;
-            }
+        $sesKop = (int) ($props['sesKop'] ?? 0);
+        $uesKop = (int) ($props['uesKop'] ?? 0);
+        if ($sesKop + $uesKop <= 0) {
+            return;
         }
-        if ($changed) {
-            $order->save();
-        }
+        OrderDiscount::apply($order, $sesKop, $uesKop, (int) ($props['cashKop'] ?? 0));
+        $order->save();
     }
 
     /** @param array<string, string> $props */
@@ -647,7 +647,8 @@ class EventHandlers
         }
         OrderDiscount::apply(
             $order,
-            (int) ($props['sesKop'] ?? 0) + (int) ($props['uesKop'] ?? 0),
+            (int) ($props['sesKop'] ?? 0),
+            (int) ($props['uesKop'] ?? 0),
             (int) ($props['cashKop'] ?? 0),
         );
     }

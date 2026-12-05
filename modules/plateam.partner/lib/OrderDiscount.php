@@ -5,21 +5,32 @@ namespace Plateam\Partner;
 class OrderDiscount
 {
     public const CERT_PAYMENT_XML_ID = 'PLATEAM_CERT';
+    public const SES_PAYMENT_XML_ID = 'PLATEAM_SES';
+    public const UES_PAYMENT_XML_ID = 'PLATEAM_UES';
 
     /** Preferred stub handler from devtools (optional on partner shops). */
     public const PREFERRED_HANDLER = 'plateam_stub';
 
     public const FALLBACK_PAY_SYSTEM_NAME = 'PLATEAM';
 
+    public static function isCertificateXmlId(string $xmlId): bool
+    {
+        return $xmlId === self::CERT_PAYMENT_XML_ID
+            || $xmlId === self::SES_PAYMENT_XML_ID
+            || $xmlId === self::UES_PAYMENT_XML_ID;
+    }
+
     /**
-     * Два платежа: сертификаты и остаток деньгами.
+     * Отдельные оплаты собственного и универсального сертификатов и остаток деньгами.
      * Цену заказа и скидку Битрикса не меняем.
      *
-     * @return bool false, если сертификатный платёж не удалось создать
+     * Собственный списывается первым. Если оба больше цены, универсальный урезается.
+     *
+     * @return bool false, если сертификатную оплату не удалось создать
      */
-    public static function apply(\Bitrix\Sale\Order $order, int $certKop, int $cashKop): bool
+    public static function apply(\Bitrix\Sale\Order $order, int $sesKop, int $uesKop, int $cashKop): bool
     {
-        return self::splitPayments($order, $certKop, $cashKop);
+        return self::splitPayments($order, $sesKop, $uesKop, $cashKop);
     }
 
     /** @return array{sesKop:int,uesKop:int,certKop:int,cashKop:int} */
@@ -42,29 +53,26 @@ class OrderDiscount
 
     /**
      * Платёж покупателя остаётся его платёжной системой, SUM = остаток деньгами.
-     * Сертификаты — отдельный оплаченный платёж. Повторный вызов не создаёт второй.
+     * Собственный и универсальный сертификаты — отдельные оплаченные платежи.
      */
-    private static function splitPayments(\Bitrix\Sale\Order $order, int $certKop, int $cashKop): bool
+    private static function splitPayments(\Bitrix\Sale\Order $order, int $sesKop, int $uesKop, int $cashKop): bool
     {
-        $priceRub = round((float) $order->getPrice(), 2);
-        $cashRub = round(max(0, $cashKop) / 100, 2);
-        if ($cashRub > $priceRub) {
-            $cashRub = $priceRub;
-        }
-        $certRub = round(max(0, $priceRub - $cashRub), 2);
-        if ($certKop <= 0) {
+        if ($sesKop + $uesKop <= 0) {
             return true;
         }
 
+        $priceRub = round((float) $order->getPrice(), 2);
+        $parts = self::rubles($priceRub, $sesKop, $uesKop, $cashKop);
         $collection = $order->getPaymentCollection();
         $cashPayment = null;
-        $certPayment = null;
+        $byXml = [];
         foreach ($collection as $payment) {
             if ($payment->isInner()) {
                 continue;
             }
-            if ((string) $payment->getField('XML_ID') === self::CERT_PAYMENT_XML_ID) {
-                $certPayment = $payment;
+            $xmlId = (string) $payment->getField('XML_ID');
+            if (self::isCertificateXmlId($xmlId)) {
+                $byXml[$xmlId] = $payment;
                 continue;
             }
             if ($cashPayment === null) {
@@ -73,52 +81,117 @@ class OrderDiscount
         }
 
         if ($cashPayment && !$cashPayment->isPaid()) {
-            $cashPayment->setField('SUM', $cashRub);
-            if ($cashRub <= 0) {
+            $cashPayment->setField('SUM', $parts['cash']);
+            if ($parts['cash'] <= 0) {
                 self::closeZeroCashPayment($cashPayment);
             }
-        } elseif (!$cashPayment && $cashRub > 0) {
+        } elseif (!$cashPayment && $parts['cash'] > 0) {
             $paySystem = self::resolvePaySystem((int) $order->getPersonTypeId());
             if ($paySystem['id'] <= 0) {
                 return false;
             }
             $created = $collection->createItem();
             $created->setFields([
-                'SUM' => $cashRub,
+                'SUM' => $parts['cash'],
                 'CURRENCY' => $order->getCurrency(),
                 'PAY_SYSTEM_ID' => $paySystem['id'],
                 'PAY_SYSTEM_NAME' => $paySystem['name'],
             ]);
         }
 
-        if ($certPayment) {
-            if (!$certPayment->isPaid()) {
-                $certPayment->setField('SUM', $certRub);
-                $certPayment->setField('PAY_SYSTEM_NAME', 'PLATEAM сертификаты');
+        $legacy = $byXml[self::CERT_PAYMENT_XML_ID] ?? null;
+        if ($legacy && !$legacy->isPaid() && method_exists($legacy, 'delete')) {
+            $legacy->delete();
+        }
+
+        $ok = self::upsertCertificatePayment(
+            $order,
+            $byXml[self::SES_PAYMENT_XML_ID] ?? null,
+            self::SES_PAYMENT_XML_ID,
+            'PLATEAM собственный сертификат',
+            $parts['ses']
+        );
+        if (!$ok) {
+            return false;
+        }
+
+        return self::upsertCertificatePayment(
+            $order,
+            $byXml[self::UES_PAYMENT_XML_ID] ?? null,
+            self::UES_PAYMENT_XML_ID,
+            'PLATEAM универсальный сертификат',
+            $parts['ues']
+        );
+    }
+
+    /**
+     * Суммы в рублях сходятся с ценой заказа.
+     * Лишние копейки округления садятся на последнюю ненулевую сертификатную оплату.
+     *
+     * @return array{ses:float,ues:float,cash:float}
+     */
+    private static function rubles(float $priceRub, int $sesKop, int $uesKop, int $cashKop): array
+    {
+        $ses = round(max(0, $sesKop) / 100, 2);
+        $ues = round(max(0, $uesKop) / 100, 2);
+        $cash = round(max(0, $cashKop) / 100, 2);
+        if ($ses > $priceRub) {
+            $ses = $priceRub;
+        }
+        if ($ses + $ues > $priceRub) {
+            $ues = round($priceRub - $ses, 2);
+        }
+        $cash = round($priceRub - $ses - $ues, 2);
+        if ($cash < 0) {
+            $cash = 0.0;
+        }
+
+        return ['ses' => $ses, 'ues' => $ues, 'cash' => $cash];
+    }
+
+    /**
+     * @param \Bitrix\Sale\Payment|null $payment
+     */
+    private static function upsertCertificatePayment(
+        \Bitrix\Sale\Order $order,
+        $payment,
+        string $xmlId,
+        string $name,
+        float $sum
+    ): bool {
+        if ($sum <= 0) {
+            if ($payment && !$payment->isPaid() && method_exists($payment, 'delete')) {
+                $payment->delete();
             }
-        } else {
+            return true;
+        }
+
+        if (!$payment) {
             $paySystemId = self::defaultPaySystemId((int) $order->getPersonTypeId());
-            if ($paySystemId <= 0 || $certRub <= 0) {
+            if ($paySystemId <= 0) {
                 return false;
             }
-            $certPayment = $collection->createItem();
-            $certPayment->setFields([
-                'SUM' => $certRub,
+            $payment = $order->getPaymentCollection()->createItem();
+            $payment->setFields([
+                'SUM' => $sum,
                 'CURRENCY' => $order->getCurrency(),
                 'PAY_SYSTEM_ID' => $paySystemId,
-                'PAY_SYSTEM_NAME' => 'PLATEAM сертификаты',
-                'XML_ID' => self::CERT_PAYMENT_XML_ID,
+                'PAY_SYSTEM_NAME' => $name,
+                'XML_ID' => $xmlId,
             ]);
-        }
-
-        if (!$certPayment->isPaid()) {
-            $paid = $certPayment->setPaid('Y');
-            if ($paid instanceof \Bitrix\Main\Result && !$paid->isSuccess()) {
-                return false;
+        } elseif (!$payment->isPaid()) {
+            $payment->setField('SUM', $sum);
+            $payment->setField('PAY_SYSTEM_NAME', $name);
+            if ((string) $payment->getField('XML_ID') === '') {
+                $payment->setField('XML_ID', $xmlId);
             }
         }
 
-        return true;
+        if ($payment->isPaid()) {
+            return true;
+        }
+        $paid = $payment->setPaid('Y');
+        return !($paid instanceof \Bitrix\Main\Result && !$paid->isSuccess());
     }
 
     /** Нулевой остаток не должен уводить на эквайринг. */
