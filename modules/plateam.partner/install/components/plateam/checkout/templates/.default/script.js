@@ -1045,6 +1045,30 @@
       return text.indexOf('оформить') !== -1;
     }
 
+    function orderSaveControl(target) {
+      var direct =
+        target &&
+        target.closest &&
+        target.closest('[data-save-button="true"], a.btn-order-save');
+      if (direct) return direct;
+      return document.querySelector(
+        '#bx-soa-orderSave [data-save-button], a.btn-order-save',
+      );
+    }
+
+    function submitBitrixOrder(btn) {
+      var cmp = window.BX && window.BX.Sale && window.BX.Sale.OrderAjaxComponent;
+      if (cmp && typeof cmp.clickOrderSaveAction === 'function') {
+        cmp.clickOrderSaveAction({
+          target: btn || document.body,
+          preventDefault: function () {},
+          stopPropagation: function () {},
+        });
+        return;
+      }
+      if (btn) btn.click();
+    }
+
     function isCheckoutPayClick(target) {
       if (!target || !target.closest) return false;
       if (target.closest('#bx-soa-orderSave, [data-save-button="true"]')) return true;
@@ -1199,9 +1223,7 @@
         ev.preventDefault();
         ev.stopPropagation();
         window.__plateamOrderStashBusy = true;
-        var btn =
-          document.getElementById('bx-soa-orderSave') ||
-          ev.target.closest('#bx-soa-orderSave, [data-save-button="true"], button, input, a');
+        var btn = orderSaveControl(ev.target);
         stash(s).then(function (res) {
           window.__plateamOrderStashBusy = false;
           if (!res || !res.ok) {
@@ -1210,7 +1232,7 @@
             );
             return;
           }
-          if (btn) btn.click();
+          submitBitrixOrder(btn);
         });
       },
       true,
