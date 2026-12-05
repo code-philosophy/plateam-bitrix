@@ -22,7 +22,7 @@ $activateRef = (string) ($arResult['PROMO_ACTIVATE_REF'] ?? '');
 $ownCode = (string) ($arResult['PROMO_OWN_CODE'] ?? '');
 
 $this->addExternalCss($templateFolder . '/style.css');
-$scriptUrl = $templateFolder . '/script.js?v=20261205a';
+$scriptUrl = $templateFolder . '/script.js?v=20261205c';
 $platformOrigin = rtrim((string) ($arResult['PLATFORM_ORIGIN'] ?? ''), '/');
 $brandSrc = $platformOrigin !== ''
     ? $platformOrigin . '/brand/plateam-wordmark-light.svg?v=2'

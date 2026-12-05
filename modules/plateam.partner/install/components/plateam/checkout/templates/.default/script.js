@@ -460,9 +460,6 @@
       if (document.cookie.indexOf('plateam_clear_cert_pick=1') !== -1) {
         reset = true;
       }
-      if (orderTotalKop <= 0) {
-        reset = true;
-      }
       if (!reset) return false;
       pick.ses = false;
       pick.ues = false;
@@ -691,6 +688,27 @@
       applyBitrixTotals(calcUse(sessionRef));
     }
 
+    /**
+     * Корзина и sale.order.ajax дорисовывают сумму после первого рендера.
+     * Если к этому моменту баланс уже есть, а плиток ещё нет — выбрать сертификаты и записать stash.
+     */
+    function afterTotalKnown() {
+      if (!sessionRef) return;
+      var bal = sessionRef.balance || {};
+      var spendable = (bal.sesForThisPartnerKop || 0) + (bal.uesKop || 0);
+      var total = effectiveOrderTotalKop();
+      var hasTiles = !!root.querySelector('[data-toggle-cert]');
+      if (total > 0 && spendable > 0 && !hasTiles) {
+        render(sessionRef);
+        maybeStashSession(sessionRef);
+        return;
+      }
+      refreshBitrixTotals();
+      if (total > 0 && (pick.ses || pick.ues)) {
+        maybeStashSession(sessionRef);
+      }
+    }
+
     function hookBitrixComponents() {
       if (!window.BX || !window.BX.Sale) return false;
       var hooked = false;
@@ -703,7 +721,7 @@
           basketProto.fillTotalBlocks = function () {
             origFill.apply(this, arguments);
             captureBaseFromBasketComponent(this);
-            refreshBitrixTotals();
+            afterTotalKnown();
           };
           hooked = true;
         }
@@ -715,7 +733,7 @@
         BX.Sale.OrderAjaxComponent.editTotalBlock = function () {
           origEdit.apply(this, arguments);
           captureBaseFromSoaComponent(this);
-          refreshBitrixTotals();
+          afterTotalKnown();
         };
         hooked = true;
       }
@@ -1029,6 +1047,7 @@
 
     function isCheckoutPayClick(target) {
       if (!target || !target.closest) return false;
+      if (target.closest('#bx-soa-orderSave, [data-save-button="true"]')) return true;
       var btn = target.closest(
         '#bx-soa-orderSave, button, input[type="submit"], input[type="button"], a, .btn',
       );
@@ -1151,11 +1170,13 @@
       maybeStashSession(session);
     });
 
-    var lettingSubmitThrough = false;
     document.addEventListener(
       'click',
       function (ev) {
-        if (lettingSubmitThrough) return;
+        // Повторный click() после stash ненадёжный: скрипт на странице заказа
+        // поднимается повторно, у каждой копии свой флаг, и запросы зацикливаются.
+        // Синтетический клик пропускаем во всех копиях — его не перехватываем.
+        if (!ev.isTrusted) return;
         var pay = isCheckoutPayClick(ev.target);
         var toOrder = !pay && isCartToOrderClick(ev.target);
         if (!pay && !toOrder) return;
@@ -1170,22 +1191,26 @@
           stashBeacon(s);
           return;
         }
+        if (window.__plateamOrderStashBusy) {
+          ev.preventDefault();
+          ev.stopPropagation();
+          return;
+        }
         ev.preventDefault();
         ev.stopPropagation();
-        var btn = ev.target.closest('#bx-soa-orderSave, button, input, a, .btn');
+        window.__plateamOrderStashBusy = true;
+        var btn =
+          document.getElementById('bx-soa-orderSave') ||
+          ev.target.closest('#bx-soa-orderSave, [data-save-button="true"], button, input, a');
         stash(s).then(function (res) {
+          window.__plateamOrderStashBusy = false;
           if (!res || !res.ok) {
             window.alert(
               'Не удалось применить сертификаты. Обновите страницу и оформите заказ ещё раз.',
             );
             return;
           }
-          lettingSubmitThrough = true;
-          try {
-            if (btn) btn.click();
-          } finally {
-            lettingSubmitThrough = false;
-          }
+          if (btn) btn.click();
         });
       },
       true,
