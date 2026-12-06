@@ -20,7 +20,7 @@
       '/local/modules/plateam.partner/tools/promo_status.php';
     var pick = { ses: false, ues: false };
     var sessionRef = null;
-    var PICK_KEY = 'plateam_cert_pick';
+    var PICK_KEY = 'plateam_cert_pick_v2';
     var PROMO_ACT_KEY = 'plateam_promo_activated';
     /** One-shot: after own-promo flash/hop, force welcome even if dismiss was set. */
     var WELCOME_AFTER_OWN_KEY = 'plateam_welcome_after_own_promo';
@@ -474,22 +474,6 @@
       loadPick();
     }
 
-    /** Первый заход с балансом: списать оба сертификата, пока покупатель сам не выключит плитку. */
-    function ensureDefaultPick(session) {
-      var bal = (session && session.balance) || {};
-      var sesAvail = bal.sesForThisPartnerKop || 0;
-      var uesAvail = bal.uesKop || 0;
-      if (sesAvail <= 0 && uesAvail <= 0) return;
-      try {
-        if (sessionStorage.getItem(PICK_KEY)) return;
-      } catch (e) {
-        return;
-      }
-      pick.ses = sesAvail > 0;
-      pick.ues = uesAvail > 0;
-      savePick();
-    }
-
     if (baseTotal.kop > 0) {
       baseTotal.formatted = rub(baseTotal.kop);
     }
@@ -591,16 +575,25 @@
       setBaseTotal(Math.round(priceRub * 100));
     }
 
+    function isAdjustedPriceNode(el) {
+      return !!(
+        el &&
+        el.classList &&
+        (el.classList.contains('plateam-total-adjusted') ||
+          el.classList.contains('plateam-promo-flash'))
+      );
+    }
+
     function captureBaseFromDomIfNeeded() {
       if (pick.ses || pick.ues) return;
       var priceEl = document.querySelector('[data-entity="basket-total-price"]');
-      if (priceEl) {
+      if (priceEl && !isAdjustedPriceNode(priceEl)) {
         var kop = parseRub(priceEl.textContent);
         if (kop > 0) setBaseTotal(kop);
         return;
       }
       var soaTotal = document.querySelector('.bx-soa-cart-total-line-total .bx-soa-cart-d');
-      if (soaTotal) {
+      if (soaTotal && !isAdjustedPriceNode(soaTotal)) {
         var soaKop = parseRub(soaTotal.textContent);
         if (soaKop > 0) setBaseTotal(soaKop);
       }
@@ -664,10 +657,10 @@
           totalValue.classList.add('plateam-total-adjusted');
         } else {
           if (certLine) certLine.remove();
-          if (totalValue.classList.contains('plateam-total-adjusted')) {
-            totalValue.classList.remove('plateam-total-adjusted');
+          if (totalValue.classList.contains('plateam-total-adjusted') && baseTotal.kop > 0) {
+            totalValue.textContent = rub(baseTotal.kop);
           }
-          // Без сертификатов оставляем разметку Bitrix (innerHTML с валютой) как есть.
+          totalValue.classList.remove('plateam-total-adjusted');
         }
       });
     }
@@ -967,7 +960,6 @@
         return;
       }
 
-      ensureDefaultPick(session);
       renderTiles(session);
     }
 
