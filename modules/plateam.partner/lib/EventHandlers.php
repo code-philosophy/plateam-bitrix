@@ -708,6 +708,45 @@ class EventHandlers
             }
         } catch (\Throwable $e) {
         }
+        self::refreshOrderPaidSum($order);
+    }
+
+    /**
+     * Оплаченные сертификаты пишутся в платежи уже после сохранения заказа.
+     * SUM_PAID в шапке заказа из-за этого остаётся 0, хотя оплаты стоят «Оплачено».
+     */
+    private static function refreshOrderPaidSum(\Bitrix\Sale\Order $order): void
+    {
+        $id = (int) $order->getId();
+        if ($id <= 0) {
+            return;
+        }
+        $collection = $order->getPaymentCollection();
+        $paid = method_exists($collection, 'getPaidSum') ? (float) $collection->getPaidSum() : 0.0;
+        $price = (float) $order->getPrice();
+        if (class_exists(\Bitrix\Sale\PriceMaths::class)) {
+            $paid = \Bitrix\Sale\PriceMaths::roundPrecision($paid);
+            $price = \Bitrix\Sale\PriceMaths::roundPrecision($price);
+        } else {
+            $paid = round($paid, 2);
+            $price = round($price, 2);
+        }
+        if ($paid > $price) {
+            $paid = $price;
+        }
+        $payed = ($price > 0 && $paid >= $price) ? 'Y' : 'N';
+        if ((string) $order->getField('PAYED') === 'Y') {
+            $payed = 'Y';
+        }
+        try {
+            $order->setFieldNoDemand('SUM_PAID', $paid);
+            $order->setFieldNoDemand('PAYED', $payed);
+            \Bitrix\Sale\Internals\OrderTable::update($id, [
+                'SUM_PAID' => $paid,
+                'PAYED' => $payed,
+            ]);
+        } catch (\Throwable $e) {
+        }
     }
 
     /** Оплаченный сертификатный платёж сохраняется вместе с заказом, повторно не создаётся. */
