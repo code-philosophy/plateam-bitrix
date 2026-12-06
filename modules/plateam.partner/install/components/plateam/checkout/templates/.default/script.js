@@ -541,6 +541,7 @@
     }
 
     function calcUse(session) {
+      syncBaseFromBasket();
       var bal = (session && session.balance) || {};
       return allocateFromPick(
         effectiveOrderTotalKop(),
@@ -562,9 +563,25 @@
     function captureBaseFromBasketComponent(comp) {
       if (!comp || !comp.result || !comp.result.TOTAL_RENDER_DATA) return;
       var data = comp.result.TOTAL_RENDER_DATA;
-      var priceRub = parseFloat(data.PRICE);
+      var raw =
+        data.PRICE_NEW != null && data.PRICE_NEW !== '' ? data.PRICE_NEW : data.PRICE;
+      var priceRub = parseFloat(raw);
       if (isNaN(priceRub) || priceRub <= 0) return;
       setBaseTotal(Math.round(priceRub * 100));
+    }
+
+    function syncBaseFromBasket() {
+      var basket = window.BX && window.BX.Sale && window.BX.Sale.BasketComponent;
+      if (basket && basket.result && basket.result.TOTAL_RENDER_DATA) {
+        captureBaseFromBasketComponent(basket);
+        return;
+      }
+      var soa = window.BX && window.BX.Sale && window.BX.Sale.OrderAjaxComponent;
+      if (soa && soa.result && soa.result.TOTAL) {
+        captureBaseFromSoaComponent(soa);
+        return;
+      }
+      captureBaseFromDomIfNeeded();
     }
 
     function captureBaseFromSoaComponent(comp) {
@@ -702,20 +719,28 @@
       }
     }
 
+    function hookFillTotal(owner) {
+      if (!owner || owner.__plateamFillTotalHook || typeof owner.fillTotalBlocks !== 'function') {
+        return false;
+      }
+      owner.__plateamFillTotalHook = true;
+      var origFill = owner.fillTotalBlocks;
+      owner.fillTotalBlocks = function () {
+        var result = origFill.apply(this, arguments);
+        captureBaseFromBasketComponent(this);
+        afterTotalKnown();
+        return result;
+      };
+      return true;
+    }
+
     function hookBitrixComponents() {
       if (!window.BX || !window.BX.Sale) return false;
       var hooked = false;
 
-      if (BX.Sale.BasketComponent && BX.Sale.BasketComponent.prototype) {
-        var basketProto = BX.Sale.BasketComponent.prototype;
-        if (!basketProto.__plateamFillTotalHook) {
-          basketProto.__plateamFillTotalHook = true;
-          var origFill = basketProto.fillTotalBlocks;
-          basketProto.fillTotalBlocks = function () {
-            origFill.apply(this, arguments);
-            captureBaseFromBasketComponent(this);
-            afterTotalKnown();
-          };
+      if (BX.Sale.BasketComponent) {
+        if (hookFillTotal(BX.Sale.BasketComponent)) hooked = true;
+        if (BX.Sale.BasketComponent.prototype && hookFillTotal(BX.Sale.BasketComponent.prototype)) {
           hooked = true;
         }
       }
@@ -1088,6 +1113,14 @@
       window.BX.addCustomEvent('OnBasketChange', function () {
         paintOwnCouponGreen();
         schedulePromoCheck(50);
+        setTimeout(function () {
+          syncBaseFromBasket();
+          refreshBitrixTotals();
+        }, 50);
+        setTimeout(function () {
+          syncBaseFromBasket();
+          refreshBitrixTotals();
+        }, 450);
       });
       window.BX.addCustomEvent('OnCouponApply', function () {
         paintOwnCouponGreen();
