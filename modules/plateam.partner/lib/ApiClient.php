@@ -4,8 +4,10 @@ namespace Plateam\Partner;
 
 class ApiClient
 {
-    private string $apiBase;
-    private string $apiKey;
+    /** @var string */
+    private $apiBase;
+    /** @var string */
+    private $apiKey;
 
     public function __construct(?string $apiBase = null, ?string $apiKey = null)
     {

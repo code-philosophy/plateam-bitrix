@@ -48,7 +48,7 @@ class OrderPropertyInstaller
     {
         $rs = CSaleOrderPropsGroup::GetList(
             ['SORT' => 'ASC'],
-            ['PERSON_TYPE_ID' => $personTypeId, 'NAME' => 'PLATEAM'],
+            ['PERSON_TYPE_ID' => $personTypeId, 'NAME' => 'PLATEAM']
         );
         if ($row = $rs->Fetch()) {
             return (int) $row['ID'];
@@ -65,7 +65,7 @@ class OrderPropertyInstaller
     {
         $rs = CSaleOrderProps::GetList(
             [],
-            ['PERSON_TYPE_ID' => $personTypeId, 'CODE' => $def['CODE']],
+            ['PERSON_TYPE_ID' => $personTypeId, 'CODE' => $def['CODE']]
         );
         if ($rs->Fetch()) {
             return;

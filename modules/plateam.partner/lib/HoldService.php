@@ -4,7 +4,8 @@ namespace Plateam\Partner;
 
 class HoldService
 {
-    private ApiClient $client;
+    /** @var ApiClient */
+    private $client;
 
     public function __construct(?ApiClient $client = null)
     {

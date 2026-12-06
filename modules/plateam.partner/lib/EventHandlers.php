@@ -9,10 +9,14 @@ use Bitrix\Main\Loader;
 
 class EventHandlers
 {
-    private static bool $orderSaveBusy = false;
-    private static bool $coverBusy = false;
-    private static bool $cancelBusy = false;
-    private static bool $saveAborted = false;
+    /** @var bool */
+    private static $orderSaveBusy = false;
+    /** @var bool */
+    private static $coverBusy = false;
+    /** @var bool */
+    private static $cancelBusy = false;
+    /** @var bool */
+    private static $saveAborted = false;
 
     /**
      * Сертификаты резервируются до записи заказа.
@@ -53,7 +57,7 @@ class EventHandlers
         $amounts = OrderDiscount::normalizeAmounts(
             SessionBridge::rubToKop($order->getPrice()),
             (int) ($checkout['sesKop'] ?? 0),
-            (int) ($checkout['uesKop'] ?? 0),
+            (int) ($checkout['uesKop'] ?? 0)
         );
         if ($amounts['certKop'] <= 0) {
             self::rememberIdentity($order, $checkout);
@@ -563,7 +567,7 @@ class EventHandlers
             $amounts = OrderDiscount::normalizeAmounts(
                 SessionBridge::rubToKop($order->getPrice()),
                 (int) ($checkout['sesKop'] ?? 0),
-                (int) ($checkout['uesKop'] ?? 0),
+                (int) ($checkout['uesKop'] ?? 0)
             );
         }
 
@@ -642,7 +646,7 @@ class EventHandlers
             $normalized = OrderDiscount::normalizeAmounts(
                 SessionBridge::rubToKop($order->getPrice()),
                 (int) ($checkout['sesKop'] ?? 0),
-                (int) ($checkout['uesKop'] ?? 0),
+                (int) ($checkout['uesKop'] ?? 0)
             );
             if ($normalized['certKop'] <= 0) {
                 return;
@@ -787,7 +791,7 @@ class EventHandlers
             $order,
             (int) ($props['sesKop'] ?? 0),
             (int) ($props['uesKop'] ?? 0),
-            (int) ($props['cashKop'] ?? 0),
+            (int) ($props['cashKop'] ?? 0)
         );
     }
 

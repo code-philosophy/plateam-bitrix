@@ -125,7 +125,7 @@ class PromoBridge
     }
 
     /** @var list<string> */
-    private static array $lastStripped = [];
+    private static $lastStripped = [];
 
     /**
      * @return list<string> снятые чужие коды
