@@ -31,6 +31,12 @@
    <?php $APPLICATION->IncludeComponent('plateam:checkout', '', [], false); ?>
    ```
 
+   На страницу оформления заказа — те же плитки, без автосписания:
+
+   ```php
+   <?php $APPLICATION->IncludeComponent('plateam:checkout', '', ['MODE' => 'summary'], false); ?>
+   ```
+
 6. Кнопка **Проверить ключ** (смотрите `keyEnv`)
 
 Подробно: [INSTALL.md](INSTALL.md).
